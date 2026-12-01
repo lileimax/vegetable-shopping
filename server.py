@@ -3,6 +3,7 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from decimal import Decimal, ROUND_HALF_UP
 import psycopg
 ROOT=Path(__file__).resolve().parent
 DB=os.environ['DATABASE_URL']; PASSWORD=os.environ['GROUP_PASSWORD']; ADMIN=os.environ.get('ADMIN_PASSWORD','')
@@ -25,14 +26,45 @@ with connect() as c:
   c.execute('ALTER TABLE orders DROP CONSTRAINT orders_pkey')
   c.execute('ALTER TABLE orders ADD PRIMARY KEY (batch_id,token)')
  c.execute('CREATE UNIQUE INDEX IF NOT EXISTS one_open_batch ON batches ((1)) WHERE closed_at IS NULL')
-def clean_order(o):
+ c.execute("ALTER TABLE batches ADD COLUMN IF NOT EXISTS prices JSONB NOT NULL DEFAULT '{}'::jsonb")
+ c.execute('ALTER TABLE batches ADD COLUMN IF NOT EXISTS published BOOLEAN NOT NULL DEFAULT FALSE')
+UNITS={i:('pza' if i in (0,1,9) else 'kg') for i in range(19) if i!=11}
+UNITS.update({12:'tray',14:'box',15:'box'})
+
+def item_key(x):
+ return ('custom:'+x['label'].strip().lower() if x['id']==-1 else str(x['id']))+'|'+x['unit']
+def clean_order(o,old=None):
  name=o['name'].strip(); other=o.get('other','').strip(); items=o['items']; seen=set(); clean=[]
- if not 0<len(name)<=60 or len(other)>500 or not isinstance(items,list) or len(items)>12 or not(items or other):raise ValueError()
+ if not 0<len(name)<=60 or len(other)>500 or not isinstance(items,list) or len(items)>50 or not(items or other):raise ValueError()
+ legacy={(x['id'],x['unit']) for x in (old or {}).get('items',[])}
  for x in items:
   i,q,u=x['id'],x['qty'],x['unit']
-  if type(i)!=int or not 0<=i<12 or i in seen or type(q) not in (int,float) or not math.isfinite(q) or not 0<q<=1000 or u not in ('kg','pza') or (u=='pza' and q!=int(q)) or abs(q-round(q,2))>1e-8:raise ValueError()
-  seen.add(i);clean.append(dict(id=i,qty=q,unit=u))
+  if type(i)!=int or type(q) not in (int,float) or not math.isfinite(q) or not 0<q<=1000 or u not in ('kg','pza','tray','box','bag','bunch') or (u!='kg' and q!=int(q)) or abs(q-round(q,2))>1e-8:raise ValueError()
+  y=dict(id=i,qty=q,unit=u)
+  if i==-1:
+   label=x['label'].strip()
+   if not 0<len(label)<=80:raise ValueError()
+   y['label']=label
+  elif UNITS.get(i)!=u and (i,u) not in legacy:raise ValueError()
+  k=item_key(y)
+  if k in seen:raise ValueError()
+  seen.add(k);clean.append(y)
  return dict(name=name,other=other,items=clean)
+def settlement(orders,prices):
+ for o in orders:
+  total=Decimal(0);missing=False
+  if o.get('other'):
+   adjustment=prices.get('note:'+str(o.get('id','')))
+   if adjustment is None:missing=True
+   else:total+=Decimal(adjustment)
+   o['note_cost']=adjustment
+  for x in o['items']:
+   v=prices.get(item_key(x));x['price']=v
+   if v is None:missing=True;x['cost']=None
+   else:
+    cost=(Decimal(str(v))*Decimal(str(x['qty']))).quantize(Decimal('.01'),rounding=ROUND_HALF_UP);x['cost']=str(cost);total+=cost
+  o['total']=str(total);o['complete']=not missing
+ return orders
 def batch_info(row):
  i,closed,deadline=row
  return dict(id=i,closed=closed is not None,deadline=deadline.isoformat() if deadline else '',active=closed is None and (deadline is None or datetime.now(TZ).date()<=deadline))
@@ -63,8 +95,20 @@ class Handler(BaseHTTPRequestHandler):
     if admin:
      if method=='POST':
       o=self.body(); action=o['action']
-      if o.get('batch')!=bid:return self.send(409,{'error':'批次已变更 / Periodo cambiado'})
-      if action=='close':c.execute('UPDATE batches SET closed_at=NOW() WHERE id=%s AND closed_at IS NULL',(bid,))
+      if action!='prices' and o.get('batch')!=bid:return self.send(409,{'error':'批次已变更 / Periodo cambiado'})
+      if action=='prices':
+       target=o['batch']; row=c.execute('SELECT closed_at FROM batches WHERE id=%s',(target,)).fetchone()
+       if not row or row[0] is None:return self.send(409,{'error':'请先结束采购 / Cierra el periodo primero'})
+       os_= [dict(json.loads(d),id=str(i)) for i,d in c.execute('SELECT order_id,data FROM orders WHERE batch_id=%s',(target,)).fetchall()]
+       keys={item_key(x) for order in os_ for x in order['items']} | {'note:'+z['id'] for z in os_ if z.get('other')}; prices=o['prices']; publish=o.get('published') is True
+       if not isinstance(prices,dict) or not set(prices)<=keys:raise ValueError()
+       cleaned={}
+       for k,v in prices.items():
+        if not isinstance(v,str) or not re.fullmatch(r'[0-9]{1,7}(\.[0-9]{1,2})?',v):raise ValueError()
+        cleaned[k]=v
+       if publish and set(cleaned)!=keys:return self.send(409,{'error':'还有未定价商品或旧版文字备注 / Faltan precios o notas sin resolver'})
+       c.execute('UPDATE batches SET prices=%s::jsonb,published=%s WHERE id=%s',(json.dumps(cleaned),publish,target))
+      elif action=='close':c.execute('UPDATE batches SET closed_at=NOW() WHERE id=%s AND closed_at IS NULL',(bid,))
       elif action=='new':
        if not b['closed']:return self.send(409,{'error':'请先结束本期 / Cierra el periodo primero'})
        c.execute('INSERT INTO batches DEFAULT VALUES')
@@ -80,19 +124,25 @@ class Handler(BaseHTTPRequestHandler):
      bs=c.execute('SELECT id,closed_at,deadline FROM batches ORDER BY id DESC').fetchall()
      batches=[]
      for row in bs:
-      info=batch_info(row);info['orders']=[dict(json.loads(d),id=str(i)) for i,d in c.execute('SELECT order_id,data FROM orders WHERE batch_id=%s ORDER BY created_at,order_id',(row[0],)).fetchall()];batches.append(info)
+      info=batch_info(row);info['orders']=[dict(json.loads(d),id=str(i)) for i,d in c.execute('SELECT order_id,data FROM orders WHERE batch_id=%s ORDER BY created_at,order_id',(row[0],)).fetchall()]; prices,published=c.execute('SELECT prices,published FROM batches WHERE id=%s',(row[0],)).fetchone();info.update(prices=prices,published=published);settlement(info['orders'],prices);batches.append(info)
      result={'batches':batches}
     else:
      if method in ('PUT','DELETE'):
       o=self.body()
       if o.get('batch')!=bid or not b['active']:return self.send(409,{'error':'采购已截止或批次已变化，请刷新 / Periodo cerrado o cambiado, actualiza'})
       if method=='PUT':
-       data=clean_order(o)
+       old=c.execute('SELECT data FROM orders WHERE batch_id=%s AND token=%s',(bid,token)).fetchone();data=clean_order(o,json.loads(old[0]) if old else None)
        c.execute('INSERT INTO orders(batch_id,token,data) VALUES (%s,%s,%s) ON CONFLICT(batch_id,token) DO UPDATE SET data=EXCLUDED.data',(bid,token,json.dumps(data,ensure_ascii=False)))
       else:c.execute('DELETE FROM orders WHERE batch_id=%s AND token=%s',(bid,token))
      elif method!='GET':return self.send(405,{'error':'Method not allowed'})
-     rows=c.execute('SELECT token,data FROM orders WHERE batch_id=%s ORDER BY created_at,order_id',(bid,)).fetchall()
-     result={'batch':b,'orders':[json.loads(d) for t,d in rows],'mine':next((json.loads(d) for t,d in rows if t==token),None)}
+     rows=c.execute('SELECT token,data,order_id FROM orders WHERE batch_id=%s ORDER BY created_at,order_id',(bid,)).fetchall()
+     prices,published=c.execute('SELECT prices,published FROM batches WHERE id=%s',(bid,)).fetchone()
+     b['published']=published
+     mine=next((dict(json.loads(d),id=str(i)) for t,d,i in rows if t==token),None)
+     if mine and published:settlement([mine],prices)
+     history=[]
+     for i,d,pr,oid in c.execute('SELECT b.id,o.data,b.prices,o.order_id FROM orders o JOIN batches b ON b.id=o.batch_id WHERE o.token=%s AND b.published AND b.id<>%s ORDER BY b.id DESC',(token,bid)).fetchall():history.append(dict(batch=i,order=settlement([dict(json.loads(d),id=str(oid))],pr)[0]))
+     result={'batch':b,'orders':[json.loads(d) for t,d,i in rows],'mine':mine,'history':history}
    self.send(200,result)
   except (ValueError,TypeError,KeyError,AttributeError):self.send(400,{'error':'数量或格式有误 / Datos incorrectos'})
   except psycopg.Error:self.send(503,{'error':'数据库暂不可用 / Base de datos no disponible'})
